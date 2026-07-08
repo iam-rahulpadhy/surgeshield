@@ -161,7 +161,7 @@ class TenantCacheTest {
         assertThrows(IllegalArgumentException.class, () -> cache.put(1, "v", null));
         assertThrows(IllegalArgumentException.class, () -> cache.put(1, "v", Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> cache.put(1, "v", Duration.ofMillis(-5)));
-        assertThrows(ArithmeticException.class, () -> cache.put(1, "v", Duration.ofDays(365_000)));
+        assertThrows(IllegalArgumentException.class, () -> cache.put(1, "v", Duration.ofDays(365_000)));
         assertThrows(IllegalArgumentException.class, () -> cache.get(null));
         assertThrows(IllegalArgumentException.class, () -> cache.drop(null));
         cache.verifyInvariants();
