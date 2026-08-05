@@ -2,6 +2,7 @@ package com.rahulreigns.surgeshield.network;
 
 import com.rahulreigns.surgeshield.CacheConfig;
 import com.rahulreigns.surgeshield.CacheEngine;
+import com.rahulreigns.surgeshield.config.CoordinatorConfig;
 import com.rahulreigns.surgeshield.config.ServerConfig;
 import com.rahulreigns.surgeshield.coordination.CacheCoordinator;
 import com.rahulreigns.surgeshield.origin.HttpOriginLoader;
@@ -331,6 +332,83 @@ class TcpServerIntegrationTest {
         } finally {
             server.close();
             cache.close();
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void tcpStampedeCoalescesToSingleOriginFetchAndEnforcesOverloadResponse() throws Exception {
+        CacheConfig cacheConfig = CacheConfig.builder().sweepInterval(Duration.ZERO).build();
+        CoordinatorConfig coordConfig = CoordinatorConfig.builder()
+                .globalMaxConcurrentFetches(2)
+                .defaultTenantMaxConcurrentFetches(2)
+                .permitAcquireTimeout(Duration.ZERO)
+                .build();
+        ServerConfig serverConfig = ServerConfig.builder()
+                .port(0)
+                .maxActiveConnections(256)
+                .build();
+
+        try (SimulatedOriginServer origin = new SimulatedOriginServer(0);
+             CacheEngine<String, byte[]> cache = new CacheEngine<>(cacheConfig);
+             HttpOriginLoader loader = new HttpOriginLoader(
+                     Map.of("results", origin.baseUri()),
+                     Duration.ofSeconds(2), Duration.ofSeconds(2), 1024 * 1024);
+             CacheCoordinator coordinator = new CacheCoordinator(cache, loader, coordConfig);
+             TcpServer server = new TcpServer(serverConfig, coordinator)) {
+
+            cache.addTenant("results", 128);
+            origin.setResource("results", "hot-exam-key", "rank-list-2026".getBytes(StandardCharsets.UTF_8));
+            origin.setLatency(Duration.ofMillis(80));
+            server.start();
+
+            // 100 concurrent TCP clients requesting the same missing key generate exactly 1 origin HTTP request
+            int clients = 100;
+            CyclicBarrier gate = new CyclicBarrier(clients);
+            try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                List<Future<ProtocolResponse>> futures = new ArrayList<>(clients);
+                for (int i = 0; i < clients; i++) {
+                    futures.add(pool.submit(() -> {
+                        try (SurgeShieldClient client = new SurgeShieldClient("127.0.0.1", server.port())) {
+                            gate.await(5, TimeUnit.SECONDS);
+                            return client.get("results", "hot-exam-key");
+                        }
+                    }));
+                }
+                for (Future<ProtocolResponse> f : futures) {
+                    ProtocolResponse resp = f.get(5, TimeUnit.SECONDS);
+                    assertEquals(ResponseStatus.OK, resp.status());
+                    assertEquals("rank-list-2026", resp.payloadAsUtf8());
+                }
+            }
+            assertEquals(1, origin.requestsFor("results", "hot-exam-key"));
+
+            // Concurrent unique-key flood exceeding globalMaxConcurrentFetches=2 produces explicit OVERLOADED
+            int uniqueClients = 12;
+            CyclicBarrier uniqueGate = new CyclicBarrier(uniqueClients);
+            try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                List<Future<ProtocolResponse>> futures = new ArrayList<>(uniqueClients);
+                for (int i = 0; i < uniqueClients; i++) {
+                    final String uniqueKey = "miss-" + i;
+                    origin.setResource("results", uniqueKey, uniqueKey.getBytes(StandardCharsets.UTF_8));
+                    futures.add(pool.submit(() -> {
+                        try (SurgeShieldClient client = new SurgeShieldClient("127.0.0.1", server.port())) {
+                            uniqueGate.await(5, TimeUnit.SECONDS);
+                            return client.get("results", uniqueKey);
+                        }
+                    }));
+                }
+                int overloadedCount = 0;
+                for (Future<ProtocolResponse> f : futures) {
+                    ProtocolResponse resp = f.get(5, TimeUnit.SECONDS);
+                    if (resp.status() == ResponseStatus.OVERLOADED) {
+                        overloadedCount++;
+                    } else {
+                        assertEquals(ResponseStatus.OK, resp.status());
+                    }
+                }
+                assertTrue(overloadedCount > 0, "Expected some requests to be rejected with OVERLOADED");
+            }
         }
     }
 }

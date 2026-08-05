@@ -33,6 +33,8 @@ public class TenantCache<K, V> {
     private final Node<K, V> tail = new Node<>();
     private final ReentrantLock lock = new ReentrantLock();
     private Node<K, V> sweepCursor = head;
+    private long mutationSequence = 0L;
+    private final Map<K, Long> activeLoadTokens = new HashMap<>();
     private boolean active = true;
 
     TenantCache(int capacity, Duration defaultFreshTtl) {
@@ -138,6 +140,8 @@ public class TenantCache<K, V> {
         tail.prev = head;
         sweepCursor = head;
         keyNodePairs.clear();
+        mutationSequence++;
+        activeLoadTokens.clear();
     }
 
     private void ensureActive() {
@@ -189,36 +193,45 @@ public class TenantCache<K, V> {
         validateValue(value);
         long freshNanos = config.validateFreshTtlNanos(freshTtl);
         long staleNanos = config.validateStaleRetentionNanos(staleRetention);
-        long totalRetentionNanos;
-        try {
-            totalRetentionNanos = Math.addExact(freshNanos, staleNanos);
-        } catch (ArithmeticException e) {
-            throw new IllegalArgumentException("Combined freshTtl and staleRetention exceed nanosecond bounds", e);
-        }
+        long totalRetentionNanos = addRetentionNanos(freshNanos, staleNanos);
 
         lock.lock();
         try {
             ensureActive();
-            long now = timeSource.nanoTime();
-            long freshnessDeadline = now + freshNanos;
-            long hardExpirationDeadline = now + totalRetentionNanos;
-
-            Node<K, V> node = keyNodePairs.get(key);
-            if (node != null) {
-                node.value = value;
-                node.freshnessDeadlineNanos = freshnessDeadline;
-                node.hardExpirationDeadlineNanos = hardExpirationDeadline;
-                promoteNode(node);
-            } else {
-                if (keyNodePairs.size() == capacity) {
-                    evictBeforeInsert(now);
-                }
-                node = new Node<>(key, value, freshnessDeadline, hardExpirationDeadline);
-                keyNodePairs.put(key, node);
-                insertNode(node);
-            }
+            mutationSequence++;
+            activeLoadTokens.remove(key);
+            upsertEntry(key, value, freshNanos, totalRetentionNanos);
         } finally {
             lock.unlock();
+        }
+    }
+
+    private static long addRetentionNanos(long freshNanos, long staleNanos) {
+        try {
+            return Math.addExact(freshNanos, staleNanos);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("Combined freshTtl and staleRetention exceed nanosecond bounds", e);
+        }
+    }
+
+    private void upsertEntry(K key, V value, long freshNanos, long totalRetentionNanos) {
+        long now = timeSource.nanoTime();
+        long freshnessDeadline = now + freshNanos;
+        long hardExpirationDeadline = now + totalRetentionNanos;
+
+        Node<K, V> node = keyNodePairs.get(key);
+        if (node != null) {
+            node.value = value;
+            node.freshnessDeadlineNanos = freshnessDeadline;
+            node.hardExpirationDeadlineNanos = hardExpirationDeadline;
+            promoteNode(node);
+        } else {
+            if (keyNodePairs.size() == capacity) {
+                evictBeforeInsert(now);
+            }
+            node = new Node<>(key, value, freshnessDeadline, hardExpirationDeadline);
+            keyNodePairs.put(key, node);
+            insertNode(node);
         }
     }
 
@@ -289,6 +302,8 @@ public class TenantCache<K, V> {
         lock.lock();
         try {
             ensureActive();
+            mutationSequence++;
+            activeLoadTokens.remove(key);
             Node<K, V> node = keyNodePairs.remove(key);
             if (node != null) {
                 detachNode(node);
@@ -333,6 +348,53 @@ public class TenantCache<K, V> {
         lock.lock();
         try {
             return active;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    long beginLoad(K key) {
+        validateKey(key);
+        lock.lock();
+        try {
+            ensureActive();
+            long token = ++mutationSequence;
+            activeLoadTokens.put(key, token);
+            return token;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    boolean putIfLoadTokenValid(K key, V value, long expectedToken) {
+        validateKey(key);
+        validateValue(value);
+        long freshNanos = config.validateFreshTtlNanos(defaultFreshTtl);
+        long staleNanos = config.validateStaleRetentionNanos(defaultStaleRetention);
+        long totalRetentionNanos = addRetentionNanos(freshNanos, staleNanos);
+
+        lock.lock();
+        try {
+            ensureActive();
+            Long current = activeLoadTokens.remove(key);
+            if (current == null || current != expectedToken) {
+                return false;
+            }
+            mutationSequence++;
+            upsertEntry(key, value, freshNanos, totalRetentionNanos);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    void cancelLoad(K key, long expectedToken) {
+        if (key == null) {
+            return;
+        }
+        lock.lock();
+        try {
+            activeLoadTokens.remove(key, expectedToken);
         } finally {
             lock.unlock();
         }
@@ -421,7 +483,7 @@ public class TenantCache<K, V> {
             if (mapSize > capacity) {
                 throw new AssertionError("Size " + mapSize + " exceeds capacity " + capacity);
             }
-            if (!active && mapSize != 0) {
+            if (!active && (mapSize != 0 || !activeLoadTokens.isEmpty())) {
                 throw new AssertionError("Inactive tenant cache must be empty, found size " + mapSize);
             }
             verifyForwardChain(mapSize);

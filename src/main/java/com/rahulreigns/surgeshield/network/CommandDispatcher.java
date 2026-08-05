@@ -41,6 +41,7 @@ public final class CommandDispatcher {
             case UNKNOWN_TENANT -> ProtocolResponse.unknownTenant(outcome.errorMessage());
             case INVALID_REQUEST -> ProtocolResponse.invalidCommand(outcome.errorMessage());
             case UPSTREAM_FAILURE -> ProtocolResponse.upstreamError(outcome.errorMessage());
+            case OVERLOADED -> ProtocolResponse.overloaded(outcome.errorMessage());
             case INTERNAL_ERROR -> ProtocolResponse.internalError(outcome.errorMessage());
         };
     }

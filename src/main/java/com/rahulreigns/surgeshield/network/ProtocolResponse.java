@@ -42,6 +42,10 @@ public record ProtocolResponse(ResponseStatus status, byte[] payload) {
         return new ProtocolResponse(ResponseStatus.INTERNAL_ERROR, utf8(message));
     }
 
+    public static ProtocolResponse overloaded(String message) {
+        return new ProtocolResponse(ResponseStatus.OVERLOADED, utf8(message));
+    }
+
     public String payloadAsUtf8() {
         return new String(payload, StandardCharsets.UTF_8);
     }

@@ -18,6 +18,7 @@ public record GetOutcome(
         UNKNOWN_TENANT,
         INVALID_REQUEST,
         UPSTREAM_FAILURE,
+        OVERLOADED,
         INTERNAL_ERROR
     }
 
@@ -48,6 +49,11 @@ public record GetOutcome(
     public static GetOutcome upstreamFailure(String message) {
         return new GetOutcome(Status.UPSTREAM_FAILURE, null,
                 message == null || message.isBlank() ? "Upstream request failed" : message);
+    }
+
+    public static GetOutcome overloaded(String message) {
+        return new GetOutcome(Status.OVERLOADED, null,
+                message == null || message.isBlank() ? "Downstream concurrency limit exceeded" : message);
     }
 
     public static GetOutcome internalError(String message) {

@@ -206,6 +206,24 @@ public class CacheEngine<K, V> implements AutoCloseable {
         return withTenant(tenantName, TenantCache::activeSize);
     }
 
+    public long beginLoad(String tenantName, K key) {
+        return withTenant(tenantName, cache -> cache.beginLoad(key));
+    }
+
+    public boolean putIfLoadTokenValid(String tenantName, K key, V value, long loadToken) {
+        return withTenant(tenantName, cache -> cache.putIfLoadTokenValid(key, value, loadToken));
+    }
+
+    public void cancelLoad(String tenantName, K key, long loadToken) {
+        if (tenantName == null || tenantName.isBlank()) {
+            return;
+        }
+        TenantCache<K, V> cache = tenants.get(tenantName);
+        if (cache != null) {
+            cache.cancelLoad(key, loadToken);
+        }
+    }
+
     /**
      * Executes one bounded expiration sweep across all registered tenants.
      *
