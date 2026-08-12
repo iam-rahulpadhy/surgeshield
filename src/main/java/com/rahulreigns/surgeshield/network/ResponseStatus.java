@@ -10,7 +10,9 @@ public enum ResponseStatus {
     UNKNOWN_TENANT((byte) 0x03),
     UPSTREAM_ERROR((byte) 0x04),
     INTERNAL_ERROR((byte) 0x05),
-    OVERLOADED((byte) 0x06);
+    OVERLOADED((byte) 0x06),
+    STALE_OK((byte) 0x07),
+    RATE_LIMITED((byte) 0x08);
 
     private final byte code;
 
@@ -31,6 +33,8 @@ public enum ResponseStatus {
             case 0x04 -> UPSTREAM_ERROR;
             case 0x05 -> INTERNAL_ERROR;
             case 0x06 -> OVERLOADED;
+            case 0x07 -> STALE_OK;
+            case 0x08 -> RATE_LIMITED;
             default -> throw new ProtocolException(
                     "Unknown response status: 0x" + Integer.toHexString(Byte.toUnsignedInt(code)));
         };

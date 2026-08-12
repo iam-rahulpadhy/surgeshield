@@ -14,11 +14,13 @@ public record GetOutcome(
     public enum Status {
         HIT,
         MISS_LOADED,
+        STALE_HIT,
         NOT_FOUND,
         UNKNOWN_TENANT,
         INVALID_REQUEST,
         UPSTREAM_FAILURE,
         OVERLOADED,
+        RATE_LIMITED,
         INTERNAL_ERROR
     }
 
@@ -32,6 +34,10 @@ public record GetOutcome(
 
     public static GetOutcome loaded(byte[] value) {
         return new GetOutcome(Status.MISS_LOADED, Objects.requireNonNull(value, "value can't be null"), null);
+    }
+
+    public static GetOutcome staleHit(byte[] value) {
+        return new GetOutcome(Status.STALE_HIT, Objects.requireNonNull(value, "value can't be null"), null);
     }
 
     public static GetOutcome notFound() {
@@ -54,6 +60,15 @@ public record GetOutcome(
     public static GetOutcome overloaded(String message) {
         return new GetOutcome(Status.OVERLOADED, null,
                 message == null || message.isBlank() ? "Downstream concurrency limit exceeded" : message);
+    }
+
+    public static GetOutcome rateLimited(String message) {
+        return new GetOutcome(Status.RATE_LIMITED, null,
+                message == null || message.isBlank() ? "Rate limit exceeded" : message);
+    }
+
+    public boolean isStale() {
+        return status == Status.STALE_HIT;
     }
 
     public static GetOutcome internalError(String message) {

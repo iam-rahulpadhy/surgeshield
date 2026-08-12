@@ -270,10 +270,22 @@ public class TenantCache<K, V> {
     }
 
     /**
-     * Inspects an entry's lifecycle state and retained payload without promoting stale items.
+     * Inspects an entry's lifecycle state and retained payload without promoting items.
      * Hard-expired entries are lazily evicted and never returned.
      */
     public CacheEntryView<V> inspect(K key) {
+        return lookupInternal(key, false);
+    }
+
+    /**
+     * Looks up an entry's lifecycle state and retained payload, promoting fresh entries in LRU order
+     * while leaving stale entries unpromoted and lazily evicting hard-expired entries.
+     */
+    public CacheEntryView<V> lookup(K key) {
+        return lookupInternal(key, true);
+    }
+
+    private CacheEntryView<V> lookupInternal(K key, boolean promoteFresh) {
         validateKey(key);
 
         lock.lock();
@@ -289,6 +301,9 @@ public class TenantCache<K, V> {
                 return new CacheEntryView<>(EntryState.HARD_EXPIRED, null, 0L, 0L);
             }
             EntryState state = isFresh(node, now) ? EntryState.FRESH : EntryState.STALE;
+            if (promoteFresh && state == EntryState.FRESH) {
+                promoteNode(node);
+            }
             return new CacheEntryView<>(
                     state, node.value, node.freshnessDeadlineNanos, node.hardExpirationDeadlineNanos);
         } finally {
@@ -382,6 +397,26 @@ public class TenantCache<K, V> {
             }
             mutationSequence++;
             upsertEntry(key, value, freshNanos, totalRetentionNanos);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    boolean dropIfLoadTokenValid(K key, long expectedToken) {
+        validateKey(key);
+        lock.lock();
+        try {
+            ensureActive();
+            Long current = activeLoadTokens.remove(key);
+            if (current == null || current != expectedToken) {
+                return false;
+            }
+            mutationSequence++;
+            Node<K, V> node = keyNodePairs.remove(key);
+            if (node != null) {
+                detachNode(node);
+            }
             return true;
         } finally {
             lock.unlock();

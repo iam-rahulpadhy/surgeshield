@@ -37,11 +37,13 @@ public final class CommandDispatcher {
     private static ProtocolResponse mapGetOutcome(GetOutcome outcome) {
         return switch (outcome.status()) {
             case HIT, MISS_LOADED -> ProtocolResponse.ok(outcome.value());
+            case STALE_HIT -> ProtocolResponse.staleOk(outcome.value());
             case NOT_FOUND -> ProtocolResponse.notFound(outcome.errorMessage());
             case UNKNOWN_TENANT -> ProtocolResponse.unknownTenant(outcome.errorMessage());
             case INVALID_REQUEST -> ProtocolResponse.invalidCommand(outcome.errorMessage());
             case UPSTREAM_FAILURE -> ProtocolResponse.upstreamError(outcome.errorMessage());
             case OVERLOADED -> ProtocolResponse.overloaded(outcome.errorMessage());
+            case RATE_LIMITED -> ProtocolResponse.rateLimited(outcome.errorMessage());
             case INTERNAL_ERROR -> ProtocolResponse.internalError(outcome.errorMessage());
         };
     }

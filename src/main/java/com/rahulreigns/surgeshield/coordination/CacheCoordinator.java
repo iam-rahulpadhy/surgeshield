@@ -1,12 +1,18 @@
 package com.rahulreigns.surgeshield.coordination;
 
 import com.rahulreigns.surgeshield.CacheEngine;
+import com.rahulreigns.surgeshield.CacheEntryView;
+import com.rahulreigns.surgeshield.EntryState;
 import com.rahulreigns.surgeshield.ResourceLimitException;
+import com.rahulreigns.surgeshield.TimeSource;
 import com.rahulreigns.surgeshield.UnknownTenantException;
 import com.rahulreigns.surgeshield.config.CoordinatorConfig;
 import com.rahulreigns.surgeshield.origin.OriginLoader;
 import com.rahulreigns.surgeshield.origin.OriginResult;
+import com.rahulreigns.surgeshield.ratelimit.TokenBucketRateLimiter;
+import com.rahulreigns.surgeshield.refresh.BackgroundRefreshManager;
 import com.rahulreigns.surgeshield.resilience.DownstreamConcurrencyLimiter;
+import com.rahulreigns.surgeshield.resilience.TenantResiliencePolicy;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -23,8 +29,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Coordinates cache lookups, per-key singleflight request coalescing, and bounded
- * downstream concurrency across tenants.
+ * Coordinates incoming rate limiting, cache lookup, stale-while-revalidate background refresh,
+ * per-key singleflight coalescing, bounded downstream concurrency, and stale-if-error fallback.
  *
  * <p>Blocking origin I/O and future waits never hold cache storage locks or execute inside
  * {@link ConcurrentHashMap} atomic callbacks.
@@ -36,6 +42,8 @@ public final class CacheCoordinator implements AutoCloseable {
     private final OriginLoader originLoader;
     private final CoordinatorConfig config;
     private final DownstreamConcurrencyLimiter concurrencyLimiter;
+    private final TokenBucketRateLimiter rateLimiter;
+    private final BackgroundRefreshManager refreshManager;
     private final ConcurrentHashMap<CacheKey, CompletableFuture<GetOutcome>> inFlight = new ConcurrentHashMap<>();
     private final AtomicInteger inFlightCount = new AtomicInteger();
     private final ExecutorService originExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -48,10 +56,23 @@ public final class CacheCoordinator implements AutoCloseable {
             CacheEngine<String, byte[]> cacheEngine,
             OriginLoader originLoader,
             CoordinatorConfig config) {
+        this(cacheEngine, originLoader, config,
+                Objects.requireNonNull(cacheEngine, "cacheEngine can't be null").timeSource());
+    }
+
+    public CacheCoordinator(
+            CacheEngine<String, byte[]> cacheEngine,
+            OriginLoader originLoader,
+            CoordinatorConfig config,
+            TimeSource timeSource) {
         this.cacheEngine = Objects.requireNonNull(cacheEngine, "cacheEngine can't be null");
         this.originLoader = Objects.requireNonNull(originLoader, "originLoader can't be null");
         this.config = Objects.requireNonNull(config, "config can't be null");
+        TimeSource effectiveClock = Objects.requireNonNull(timeSource, "timeSource can't be null");
         this.concurrencyLimiter = new DownstreamConcurrencyLimiter(config);
+        this.rateLimiter = new TokenBucketRateLimiter(
+                config.defaultRateLimitPolicy(), config.perTenantRateLimitPolicies(), effectiveClock);
+        this.refreshManager = new BackgroundRefreshManager(config, effectiveClock);
     }
 
     public GetOutcome get(String tenantId, String key) {
@@ -61,14 +82,44 @@ public final class CacheCoordinator implements AutoCloseable {
         if (key == null || key.isBlank()) {
             return GetOutcome.invalidRequest("key can't be blank");
         }
-
-        // Step 1: Fast fresh cache lookup before registering any singleflight state.
-        GetOutcome fastHit = tryReadCache(tenantId, key);
-        if (fastHit != null) {
-            return fastHit;
+        if (cacheEngine.isClosed()) {
+            return GetOutcome.internalError("CacheEngine has been closed");
+        }
+        if (!cacheEngine.hasTenant(tenantId)) {
+            return GetOutcome.unknownTenant(tenantId);
+        }
+        if (!rateLimiter.tryAcquire(tenantId)) {
+            return GetOutcome.rateLimited("Rate limit exceeded for tenant: " + tenantId);
         }
 
-        // Steps 2-4: Register or join an in-flight operation without blocking inside the map.
+        CacheEntryView<byte[]> view;
+        try {
+            view = cacheEngine.lookup(tenantId, key);
+        } catch (UnknownTenantException e) {
+            return GetOutcome.unknownTenant(tenantId);
+        } catch (ResourceLimitException | IllegalArgumentException e) {
+            return GetOutcome.invalidRequest(e.getMessage());
+        } catch (IllegalStateException e) {
+            return GetOutcome.internalError(e.getMessage());
+        }
+
+        if (view.state() == EntryState.FRESH) {
+            return GetOutcome.hit(view.value());
+        }
+
+        TenantResiliencePolicy policy = config.tenantResiliencePolicy(tenantId);
+        if (view.state() == EntryState.STALE && policy.staleWhileRevalidateEnabled()) {
+            scheduleBackgroundRefresh(tenantId, key, policy);
+            return GetOutcome.staleHit(view.value());
+        }
+
+        return executeOrJoinSingleflight(tenantId, key, policy);
+    }
+
+    private GetOutcome executeOrJoinSingleflight(
+            String tenantId,
+            String key,
+            TenantResiliencePolicy policy) {
         CacheKey cacheKey = new CacheKey(tenantId, key);
         CompletableFuture<GetOutcome> existing = inFlight.get(cacheKey);
         if (existing == null) {
@@ -79,61 +130,102 @@ public final class CacheCoordinator implements AutoCloseable {
             CompletableFuture<GetOutcome> candidate = new CompletableFuture<>();
             existing = inFlight.putIfAbsent(cacheKey, candidate);
             if (existing == null) {
-                return executeLeader(cacheKey, candidate);
+                return executeLeader(cacheKey, candidate, policy, false);
             }
             inFlightCount.decrementAndGet();
         }
         return awaitFollower(existing);
     }
 
-    private GetOutcome executeLeader(CacheKey cacheKey, CompletableFuture<GetOutcome> future) {
+    private void scheduleBackgroundRefresh(String tenantId, String key, TenantResiliencePolicy policy) {
+        CacheKey cacheKey = new CacheKey(tenantId, key);
+        if (inFlight.containsKey(cacheKey) || refreshManager.isInCooldown(cacheKey)) {
+            return;
+        }
+        if (inFlightCount.incrementAndGet() > config.maxInFlightOperations()) {
+            inFlightCount.decrementAndGet();
+            return;
+        }
+        CompletableFuture<GetOutcome> candidate = new CompletableFuture<>();
+        CompletableFuture<GetOutcome> existing = inFlight.putIfAbsent(cacheKey, candidate);
+        if (existing != null) {
+            inFlightCount.decrementAndGet();
+            return;
+        }
+        boolean submitted = refreshManager.submit(() -> executeLeader(cacheKey, candidate, policy, true));
+        if (!submitted) {
+            if (inFlight.remove(cacheKey, candidate)) {
+                inFlightCount.decrementAndGet();
+            }
+            candidate.complete(GetOutcome.overloaded("Background refresh capacity exhausted"));
+        }
+    }
+
+    private GetOutcome executeLeader(
+            CacheKey cacheKey,
+            CompletableFuture<GetOutcome> future,
+            TenantResiliencePolicy policy,
+            boolean isBackgroundRefresh) {
         GetOutcome outcome = null;
         long loadToken = -1L;
         boolean hasLoadToken = false;
         try {
-            // Step 5: Recheck cache to avoid redundant origin fetches caused by registration races.
-            GetOutcome recheck = tryReadCache(cacheKey.tenantId(), cacheKey.key());
-            if (recheck != null) {
-                outcome = recheck;
+            // Recheck cache to avoid redundant origin fetches caused by registration races.
+            CacheEntryView<byte[]> recheck = cacheEngine.lookup(cacheKey.tenantId(), cacheKey.key());
+            if (recheck.state() == EntryState.FRESH) {
+                outcome = GetOutcome.hit(recheck.value());
                 return outcome;
             }
 
-            try {
-                loadToken = cacheEngine.beginLoad(cacheKey.tenantId(), cacheKey.key());
-                hasLoadToken = true;
-            } catch (UnknownTenantException e) {
-                outcome = GetOutcome.unknownTenant(cacheKey.tenantId());
-                return outcome;
-            } catch (ResourceLimitException | IllegalArgumentException e) {
-                outcome = GetOutcome.invalidRequest(e.getMessage());
-                return outcome;
-            } catch (IllegalStateException e) {
-                outcome = GetOutcome.internalError(e.getMessage());
-                return outcome;
-            }
+            loadToken = cacheEngine.beginLoad(cacheKey.tenantId(), cacheKey.key());
+            hasLoadToken = true;
 
-            // Step 6: Acquire per-tenant and global downstream concurrency permits.
             Optional<DownstreamConcurrencyLimiter.Permit> maybePermit =
                     concurrencyLimiter.tryAcquire(cacheKey.tenantId());
             if (maybePermit.isEmpty()) {
+                if (isBackgroundRefresh) {
+                    refreshManager.recordFailure(cacheKey);
+                }
                 outcome = GetOutcome.overloaded("Downstream concurrency limit reached");
                 return outcome;
             }
 
-            // Step 7: Fetch from origin outside cache locks with bounded timeout.
             OriginResult originResult = loadFromOriginBounded(
                     cacheKey.tenantId(), cacheKey.key(), maybePermit.get());
             if (originResult == null) {
-                outcome = GetOutcome.upstreamFailure("Origin loader returned null");
+                refreshManager.recordFailure(cacheKey);
+                outcome = resolveFailureOutcome(
+                        cacheKey, policy, isBackgroundRefresh, true, "Origin loader returned null");
                 return outcome;
             }
 
             outcome = switch (originResult.status()) {
-                case SUCCESS -> storeAndReturn(cacheKey.tenantId(), cacheKey.key(), originResult.value(), loadToken);
-                case NOT_FOUND -> GetOutcome.notFound();
-                case TRANSIENT_FAILURE, NON_RETRYABLE_FAILURE ->
-                        GetOutcome.upstreamFailure(originResult.errorMessage());
+                case SUCCESS -> {
+                    refreshManager.recordSuccess(cacheKey);
+                    yield storeAndReturn(cacheKey.tenantId(), cacheKey.key(), originResult.value(), loadToken);
+                }
+                case NOT_FOUND -> {
+                    refreshManager.recordFailure(cacheKey);
+                    cacheEngine.dropIfLoadTokenValid(cacheKey.tenantId(), cacheKey.key(), loadToken);
+                    yield GetOutcome.notFound();
+                }
+                case NON_RETRYABLE_FAILURE -> {
+                    refreshManager.recordFailure(cacheKey);
+                    cacheEngine.dropIfLoadTokenValid(cacheKey.tenantId(), cacheKey.key(), loadToken);
+                    yield GetOutcome.upstreamFailure(originResult.errorMessage());
+                }
+                case TRANSIENT_FAILURE -> {
+                    refreshManager.recordFailure(cacheKey);
+                    yield resolveFailureOutcome(
+                            cacheKey, policy, isBackgroundRefresh, true, originResult.errorMessage());
+                }
             };
+            return outcome;
+        } catch (UnknownTenantException e) {
+            outcome = GetOutcome.unknownTenant(cacheKey.tenantId());
+            return outcome;
+        } catch (ResourceLimitException | IllegalArgumentException e) {
+            outcome = GetOutcome.invalidRequest(e.getMessage());
             return outcome;
         } catch (VirtualMachineError vme) {
             throw vme;
@@ -144,7 +236,6 @@ public final class CacheCoordinator implements AutoCloseable {
             if (hasLoadToken) {
                 cacheEngine.cancelLoad(cacheKey.tenantId(), cacheKey.key(), loadToken);
             }
-            // Step 11 & 9: Remove conditionally before completing so retrying followers start fresh.
             if (inFlight.remove(cacheKey, future)) {
                 inFlightCount.decrementAndGet();
             }
@@ -152,6 +243,25 @@ public final class CacheCoordinator implements AutoCloseable {
                     ? outcome
                     : GetOutcome.internalError("Leader completed without outcome"));
         }
+    }
+
+    private GetOutcome resolveFailureOutcome(
+            CacheKey cacheKey,
+            TenantResiliencePolicy policy,
+            boolean isBackgroundRefresh,
+            boolean eligibleForStaleFallback,
+            String errorMessage) {
+        if (!isBackgroundRefresh && eligibleForStaleFallback && policy.staleIfErrorEnabled()) {
+            // Recheck retention deadline before serving stale; hard-expired data is never returned.
+            CacheEntryView<byte[]> view = cacheEngine.inspect(cacheKey.tenantId(), cacheKey.key());
+            if (view.state() == EntryState.FRESH) {
+                return GetOutcome.hit(view.value());
+            }
+            if (view.state() == EntryState.STALE) {
+                return GetOutcome.staleHit(view.value());
+            }
+        }
+        return GetOutcome.upstreamFailure(errorMessage);
     }
 
     private OriginResult loadFromOriginBounded(
@@ -214,19 +324,6 @@ public final class CacheCoordinator implements AutoCloseable {
         }
     }
 
-    private GetOutcome tryReadCache(String tenantId, String key) {
-        try {
-            byte[] cached = cacheEngine.get(tenantId, key);
-            return cached != null ? GetOutcome.hit(cached) : null;
-        } catch (UnknownTenantException e) {
-            return GetOutcome.unknownTenant(tenantId);
-        } catch (ResourceLimitException | IllegalArgumentException e) {
-            return GetOutcome.invalidRequest(e.getMessage());
-        } catch (IllegalStateException e) {
-            return GetOutcome.internalError(e.getMessage());
-        }
-    }
-
     private GetOutcome storeAndReturn(String tenantId, String key, byte[] value, long loadToken) {
         if (value.length <= cacheEngine.config().maxValueBytes()) {
             try {
@@ -266,8 +363,17 @@ public final class CacheCoordinator implements AutoCloseable {
         return concurrencyLimiter;
     }
 
+    public TokenBucketRateLimiter rateLimiter() {
+        return rateLimiter;
+    }
+
+    public BackgroundRefreshManager refreshManager() {
+        return refreshManager;
+    }
+
     @Override
     public void close() {
+        refreshManager.close();
         originExecutor.shutdown();
         try {
             if (!originExecutor.awaitTermination(2, TimeUnit.SECONDS)) {

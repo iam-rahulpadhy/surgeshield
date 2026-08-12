@@ -1,12 +1,16 @@
 package com.rahulreigns.surgeshield.config;
 
+import com.rahulreigns.surgeshield.ratelimit.RateLimitPolicy;
+import com.rahulreigns.surgeshield.resilience.TenantResiliencePolicy;
+
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * Immutable configuration for singleflight coordination and bounded downstream concurrency.
+ * Immutable configuration for singleflight coordination, bounded downstream concurrency,
+ * stale fallback, background refresh, and per-tenant rate limiting.
  */
 public final class CoordinatorConfig {
     private static final CoordinatorConfig DEFAULTS = builder().build();
@@ -19,6 +23,15 @@ public final class CoordinatorConfig {
     private final Duration originFetchTimeout;
     private final int maxInFlightOperations;
     private final int maxConcurrentOriginWaiters;
+
+    private final TenantResiliencePolicy defaultResiliencePolicy;
+    private final Map<String, TenantResiliencePolicy> perTenantResiliencePolicies;
+    private final RateLimitPolicy defaultRateLimitPolicy;
+    private final Map<String, RateLimitPolicy> perTenantRateLimitPolicies;
+    private final int refreshMaxConcurrency;
+    private final int refreshQueueCapacity;
+    private final Duration refreshFailureCooldown;
+    private final Duration refreshMaxBackoff;
 
     private CoordinatorConfig(Builder builder) {
         if (builder.globalMaxConcurrentFetches <= 0) {
@@ -42,28 +55,78 @@ public final class CoordinatorConfig {
         if (builder.maxConcurrentOriginWaiters < 0) {
             throw new IllegalArgumentException("maxConcurrentOriginWaiters must be non-negative");
         }
-
-        Map<String, Integer> validatedOverrides = new HashMap<>(builder.perTenantMaxConcurrentFetches.size());
-        for (Map.Entry<String, Integer> entry : builder.perTenantMaxConcurrentFetches.entrySet()) {
-            String tenant = entry.getKey();
-            Integer limit = entry.getValue();
-            if (tenant == null || tenant.isBlank()) {
-                throw new IllegalArgumentException("Tenant ID in perTenantMaxConcurrentFetches can't be blank");
-            }
-            if (limit == null || limit <= 0) {
-                throw new IllegalArgumentException("Per-tenant concurrency limit must be positive for " + tenant);
-            }
-            validatedOverrides.put(tenant, limit);
+        if (builder.refreshMaxConcurrency <= 0) {
+            throw new IllegalArgumentException("refreshMaxConcurrency must be positive");
         }
+        if (builder.refreshQueueCapacity <= 0) {
+            throw new IllegalArgumentException("refreshQueueCapacity must be positive");
+        }
+        if (builder.refreshFailureCooldown == null || builder.refreshFailureCooldown.isNegative()) {
+            throw new IllegalArgumentException("refreshFailureCooldown must be non-negative");
+        }
+        if (builder.refreshMaxBackoff == null || builder.refreshMaxBackoff.isNegative()) {
+            throw new IllegalArgumentException("refreshMaxBackoff must be non-negative");
+        }
+        long cooldownNanos = toNanosChecked(builder.refreshFailureCooldown, "refreshFailureCooldown");
+        long maxBackoffNanos = toNanosChecked(builder.refreshMaxBackoff, "refreshMaxBackoff");
+        if (maxBackoffNanos < cooldownNanos) {
+            throw new IllegalArgumentException("refreshMaxBackoff cannot be less than refreshFailureCooldown");
+        }
+
+        Objects.requireNonNull(builder.defaultResiliencePolicy, "defaultResiliencePolicy can't be null");
+        Objects.requireNonNull(builder.defaultRateLimitPolicy, "defaultRateLimitPolicy can't be null");
+
+        this.perTenantMaxConcurrentFetches = validateTenantMap(
+                builder.perTenantMaxConcurrentFetches, "perTenantMaxConcurrentFetches",
+                limit -> {
+                    if (limit == null || limit <= 0) {
+                        throw new IllegalArgumentException("Per-tenant concurrency limit must be positive");
+                    }
+                });
+        this.perTenantResiliencePolicies = validateTenantMap(
+                builder.perTenantResiliencePolicies, "perTenantResiliencePolicies",
+                policy -> Objects.requireNonNull(policy, "Resilience policy can't be null"));
+        this.perTenantRateLimitPolicies = validateTenantMap(
+                builder.perTenantRateLimitPolicies, "perTenantRateLimitPolicies",
+                policy -> Objects.requireNonNull(policy, "RateLimit policy can't be null"));
 
         this.globalMaxConcurrentFetches = builder.globalMaxConcurrentFetches;
         this.defaultTenantMaxConcurrentFetches = builder.defaultTenantMaxConcurrentFetches;
-        this.perTenantMaxConcurrentFetches = Map.copyOf(validatedOverrides);
         this.permitAcquireTimeout = builder.permitAcquireTimeout;
         this.followerWaitTimeout = builder.followerWaitTimeout;
         this.originFetchTimeout = builder.originFetchTimeout;
         this.maxInFlightOperations = builder.maxInFlightOperations;
         this.maxConcurrentOriginWaiters = builder.maxConcurrentOriginWaiters;
+        this.defaultResiliencePolicy = builder.defaultResiliencePolicy;
+        this.defaultRateLimitPolicy = builder.defaultRateLimitPolicy;
+        this.refreshMaxConcurrency = builder.refreshMaxConcurrency;
+        this.refreshQueueCapacity = builder.refreshQueueCapacity;
+        this.refreshFailureCooldown = builder.refreshFailureCooldown;
+        this.refreshMaxBackoff = builder.refreshMaxBackoff;
+    }
+
+    private static <V> Map<String, V> validateTenantMap(
+            Map<String, V> source,
+            String fieldName,
+            java.util.function.Consumer<V> valueValidator) {
+        Map<String, V> validated = new HashMap<>(source.size());
+        for (Map.Entry<String, V> entry : source.entrySet()) {
+            String tenant = entry.getKey();
+            if (tenant == null || tenant.isBlank()) {
+                throw new IllegalArgumentException("Tenant ID in " + fieldName + " can't be blank");
+            }
+            valueValidator.accept(entry.getValue());
+            validated.put(tenant, entry.getValue());
+        }
+        return Map.copyOf(validated);
+    }
+
+    private static long toNanosChecked(Duration duration, String field) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException(field + " exceeds nanosecond bounds", e);
+        }
     }
 
     public static CoordinatorConfig defaults() {
@@ -110,6 +173,42 @@ public final class CoordinatorConfig {
         return maxConcurrentOriginWaiters;
     }
 
+    public TenantResiliencePolicy defaultResiliencePolicy() {
+        return defaultResiliencePolicy;
+    }
+
+    public Map<String, TenantResiliencePolicy> perTenantResiliencePolicies() {
+        return perTenantResiliencePolicies;
+    }
+
+    public TenantResiliencePolicy tenantResiliencePolicy(String tenantId) {
+        return perTenantResiliencePolicies.getOrDefault(tenantId, defaultResiliencePolicy);
+    }
+
+    public RateLimitPolicy defaultRateLimitPolicy() {
+        return defaultRateLimitPolicy;
+    }
+
+    public Map<String, RateLimitPolicy> perTenantRateLimitPolicies() {
+        return perTenantRateLimitPolicies;
+    }
+
+    public int refreshMaxConcurrency() {
+        return refreshMaxConcurrency;
+    }
+
+    public int refreshQueueCapacity() {
+        return refreshQueueCapacity;
+    }
+
+    public Duration refreshFailureCooldown() {
+        return refreshFailureCooldown;
+    }
+
+    public Duration refreshMaxBackoff() {
+        return refreshMaxBackoff;
+    }
+
     public static final class Builder {
         private int globalMaxConcurrentFetches = 64;
         private int defaultTenantMaxConcurrentFetches = 16;
@@ -119,6 +218,14 @@ public final class CoordinatorConfig {
         private Duration originFetchTimeout = Duration.ofSeconds(5);
         private int maxInFlightOperations = 4_096;
         private int maxConcurrentOriginWaiters = 1_024;
+        private TenantResiliencePolicy defaultResiliencePolicy = TenantResiliencePolicy.strict();
+        private final Map<String, TenantResiliencePolicy> perTenantResiliencePolicies = new HashMap<>();
+        private RateLimitPolicy defaultRateLimitPolicy = RateLimitPolicy.unlimited();
+        private final Map<String, RateLimitPolicy> perTenantRateLimitPolicies = new HashMap<>();
+        private int refreshMaxConcurrency = 16;
+        private int refreshQueueCapacity = 256;
+        private Duration refreshFailureCooldown = Duration.ofSeconds(1);
+        private Duration refreshMaxBackoff = Duration.ofSeconds(30);
 
         private Builder() {
         }
@@ -168,6 +275,48 @@ public final class CoordinatorConfig {
 
         public Builder maxConcurrentOriginWaiters(int maxConcurrentOriginWaiters) {
             this.maxConcurrentOriginWaiters = maxConcurrentOriginWaiters;
+            return this;
+        }
+
+        public Builder defaultResiliencePolicy(TenantResiliencePolicy defaultResiliencePolicy) {
+            this.defaultResiliencePolicy = defaultResiliencePolicy;
+            return this;
+        }
+
+        public Builder tenantResiliencePolicy(String tenantId, TenantResiliencePolicy policy) {
+            Objects.requireNonNull(tenantId, "tenantId can't be null");
+            this.perTenantResiliencePolicies.put(tenantId, policy);
+            return this;
+        }
+
+        public Builder defaultRateLimitPolicy(RateLimitPolicy defaultRateLimitPolicy) {
+            this.defaultRateLimitPolicy = defaultRateLimitPolicy;
+            return this;
+        }
+
+        public Builder tenantRateLimitPolicy(String tenantId, RateLimitPolicy policy) {
+            Objects.requireNonNull(tenantId, "tenantId can't be null");
+            this.perTenantRateLimitPolicies.put(tenantId, policy);
+            return this;
+        }
+
+        public Builder refreshMaxConcurrency(int refreshMaxConcurrency) {
+            this.refreshMaxConcurrency = refreshMaxConcurrency;
+            return this;
+        }
+
+        public Builder refreshQueueCapacity(int refreshQueueCapacity) {
+            this.refreshQueueCapacity = refreshQueueCapacity;
+            return this;
+        }
+
+        public Builder refreshFailureCooldown(Duration refreshFailureCooldown) {
+            this.refreshFailureCooldown = refreshFailureCooldown;
+            return this;
+        }
+
+        public Builder refreshMaxBackoff(Duration refreshMaxBackoff) {
+            this.refreshMaxBackoff = refreshMaxBackoff;
             return this;
         }
 

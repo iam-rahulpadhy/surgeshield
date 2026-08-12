@@ -46,6 +46,18 @@ public record ProtocolResponse(ResponseStatus status, byte[] payload) {
         return new ProtocolResponse(ResponseStatus.OVERLOADED, utf8(message));
     }
 
+    public static ProtocolResponse staleOk(byte[] payload) {
+        return new ProtocolResponse(ResponseStatus.STALE_OK, payload);
+    }
+
+    public static ProtocolResponse staleOk(String text) {
+        return staleOk(utf8(text));
+    }
+
+    public static ProtocolResponse rateLimited(String message) {
+        return new ProtocolResponse(ResponseStatus.RATE_LIMITED, utf8(message));
+    }
+
     public String payloadAsUtf8() {
         return new String(payload, StandardCharsets.UTF_8);
     }

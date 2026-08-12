@@ -174,12 +174,20 @@ public class CacheEngine<K, V> implements AutoCloseable {
         return config;
     }
 
+    public TimeSource timeSource() {
+        return timeSource;
+    }
+
     public V get(String tenantName, K key) {
         return withTenant(tenantName, cache -> cache.get(key));
     }
 
     public CacheEntryView<V> inspect(String tenantName, K key) {
         return withTenant(tenantName, cache -> cache.inspect(key));
+    }
+
+    public CacheEntryView<V> lookup(String tenantName, K key) {
+        return withTenant(tenantName, cache -> cache.lookup(key));
     }
 
     public void put(String tenantName, K key, V value) {
@@ -212,6 +220,10 @@ public class CacheEngine<K, V> implements AutoCloseable {
 
     public boolean putIfLoadTokenValid(String tenantName, K key, V value, long loadToken) {
         return withTenant(tenantName, cache -> cache.putIfLoadTokenValid(key, value, loadToken));
+    }
+
+    public boolean dropIfLoadTokenValid(String tenantName, K key, long loadToken) {
+        return withTenant(tenantName, cache -> cache.dropIfLoadTokenValid(key, loadToken));
     }
 
     public void cancelLoad(String tenantName, K key, long loadToken) {

@@ -2,11 +2,14 @@ package com.rahulreigns.surgeshield.network;
 
 import com.rahulreigns.surgeshield.CacheConfig;
 import com.rahulreigns.surgeshield.CacheEngine;
+import com.rahulreigns.surgeshield.FakeTimeSource;
 import com.rahulreigns.surgeshield.config.CoordinatorConfig;
 import com.rahulreigns.surgeshield.config.ServerConfig;
 import com.rahulreigns.surgeshield.coordination.CacheCoordinator;
 import com.rahulreigns.surgeshield.origin.HttpOriginLoader;
 import com.rahulreigns.surgeshield.origin.SimulatedOriginServer;
+import com.rahulreigns.surgeshield.ratelimit.RateLimitPolicy;
+import com.rahulreigns.surgeshield.resilience.TenantResiliencePolicy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -408,6 +411,56 @@ class TcpServerIntegrationTest {
                     }
                 }
                 assertTrue(overloadedCount > 0, "Expected some requests to be rejected with OVERLOADED");
+            }
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void tcpServerDistinguishesStaleOkAndRateLimitedResponses() throws Exception {
+        FakeTimeSource clock = new FakeTimeSource(0L);
+        CacheConfig cacheConfig = CacheConfig.builder()
+                .sweepInterval(Duration.ZERO)
+                .defaultFreshTtl(Duration.ofSeconds(10))
+                .defaultStaleRetention(Duration.ofSeconds(60))
+                .build();
+        CoordinatorConfig coordConfig = CoordinatorConfig.builder()
+                .tenantResiliencePolicy("sie", TenantResiliencePolicy.staleIfErrorOnly())
+                .tenantRateLimitPolicy("sie", RateLimitPolicy.of(2, 1.0))
+                .build();
+        ServerConfig serverConfig = ServerConfig.builder().port(0).build();
+
+        try (SimulatedOriginServer origin = new SimulatedOriginServer(0);
+             CacheEngine<String, byte[]> cache = new CacheEngine<>(cacheConfig, clock);
+             HttpOriginLoader loader = new HttpOriginLoader(
+                     Map.of("sie", origin.baseUri()),
+                     Duration.ofSeconds(2), Duration.ofSeconds(2), 1024 * 1024);
+             CacheCoordinator coordinator = new CacheCoordinator(cache, loader, coordConfig);
+             TcpServer server = new TcpServer(serverConfig, coordinator)) {
+
+            cache.addTenant("sie", 16);
+            origin.setResource("sie", "k1", "v-initial".getBytes(StandardCharsets.UTF_8));
+            server.start();
+
+            try (SurgeShieldClient client = new SurgeShieldClient("127.0.0.1", server.port())) {
+                // 1st request: fresh OK
+                ProtocolResponse fresh = client.get("sie", "k1");
+                assertEquals(ResponseStatus.OK, fresh.status());
+                assertEquals("v-initial", fresh.payloadAsUtf8());
+
+                // Advance into stale window and simulate downstream outage
+                clock.advance(Duration.ofSeconds(15));
+                origin.setOutage(true, 503);
+
+                // 2nd request: STALE_OK
+                ProtocolResponse stale = client.get("sie", "k1");
+                assertEquals(ResponseStatus.STALE_OK, stale.status());
+                assertEquals("v-initial", stale.payloadAsUtf8());
+
+                // 3rd request consumes last token (STALE_OK); 4th request is RATE_LIMITED
+                assertEquals(ResponseStatus.STALE_OK, client.get("sie", "k1").status());
+                ProtocolResponse limited = client.get("sie", "k1");
+                assertEquals(ResponseStatus.RATE_LIMITED, limited.status());
             }
         }
     }

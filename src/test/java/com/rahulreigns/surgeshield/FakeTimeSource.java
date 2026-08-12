@@ -6,10 +6,10 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Thread-safe deterministic monotonic {@link TimeSource} for testing TTL boundaries and wraparound.
  */
-final class FakeTimeSource implements TimeSource {
+public final class FakeTimeSource implements TimeSource {
     private final AtomicLong currentNanos;
 
-    FakeTimeSource(long initialNanos) {
+    public FakeTimeSource(long initialNanos) {
         this.currentNanos = new AtomicLong(initialNanos);
     }
 
@@ -18,14 +18,14 @@ final class FakeTimeSource implements TimeSource {
         return currentNanos.get();
     }
 
-    long advanceNanos(long deltaNanos) {
+    public long advanceNanos(long deltaNanos) {
         if (deltaNanos < 0) {
             throw new IllegalArgumentException("Monotonic time cannot move backwards");
         }
         return currentNanos.addAndGet(deltaNanos);
     }
 
-    long advance(Duration duration) {
+    public long advance(Duration duration) {
         return advanceNanos(duration.toNanos());
     }
 }
