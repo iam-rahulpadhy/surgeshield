@@ -32,6 +32,8 @@ public final class CoordinatorConfig {
     private final int refreshQueueCapacity;
     private final Duration refreshFailureCooldown;
     private final Duration refreshMaxBackoff;
+    private final boolean singleflightEnabled;
+    private final boolean downstreamConcurrencyLimitEnabled;
 
     private CoordinatorConfig(Builder builder) {
         if (builder.globalMaxConcurrentFetches <= 0) {
@@ -103,6 +105,8 @@ public final class CoordinatorConfig {
         this.refreshQueueCapacity = builder.refreshQueueCapacity;
         this.refreshFailureCooldown = builder.refreshFailureCooldown;
         this.refreshMaxBackoff = builder.refreshMaxBackoff;
+        this.singleflightEnabled = builder.singleflightEnabled;
+        this.downstreamConcurrencyLimitEnabled = builder.downstreamConcurrencyLimitEnabled;
     }
 
     private static <V> Map<String, V> validateTenantMap(
@@ -209,6 +213,14 @@ public final class CoordinatorConfig {
         return refreshMaxBackoff;
     }
 
+    public boolean singleflightEnabled() {
+        return singleflightEnabled;
+    }
+
+    public boolean downstreamConcurrencyLimitEnabled() {
+        return downstreamConcurrencyLimitEnabled;
+    }
+
     public static final class Builder {
         private int globalMaxConcurrentFetches = 64;
         private int defaultTenantMaxConcurrentFetches = 16;
@@ -226,6 +238,8 @@ public final class CoordinatorConfig {
         private int refreshQueueCapacity = 256;
         private Duration refreshFailureCooldown = Duration.ofSeconds(1);
         private Duration refreshMaxBackoff = Duration.ofSeconds(30);
+        private boolean singleflightEnabled = true;
+        private boolean downstreamConcurrencyLimitEnabled = true;
 
         private Builder() {
         }
@@ -317,6 +331,16 @@ public final class CoordinatorConfig {
 
         public Builder refreshMaxBackoff(Duration refreshMaxBackoff) {
             this.refreshMaxBackoff = refreshMaxBackoff;
+            return this;
+        }
+
+        public Builder singleflightEnabled(boolean singleflightEnabled) {
+            this.singleflightEnabled = singleflightEnabled;
+            return this;
+        }
+
+        public Builder downstreamConcurrencyLimitEnabled(boolean downstreamConcurrencyLimitEnabled) {
+            this.downstreamConcurrencyLimitEnabled = downstreamConcurrencyLimitEnabled;
             return this;
         }
 

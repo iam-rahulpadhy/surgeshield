@@ -57,6 +57,7 @@ public final class HttpOriginLoader implements OriginLoader, AutoCloseable {
         this.requestTimeout = requestTimeout;
         this.maxResponseBytes = maxResponseBytes;
         this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
@@ -116,11 +117,14 @@ public final class HttpOriginLoader implements OriginLoader, AutoCloseable {
                     return OriginResult.success(payload);
                 }
                 if (status == 404 || status == 410) {
+                    drainQuietly(bodyStream);
                     return OriginResult.notFound();
                 }
                 if (isTransientStatus(status)) {
+                    drainQuietly(bodyStream);
                     return OriginResult.transientFailure(status, "Upstream returned HTTP " + status);
                 }
+                drainQuietly(bodyStream);
                 return OriginResult.nonRetryableFailure(status, "Upstream rejected request with HTTP " + status);
             }
         } catch (InterruptedException e) {
@@ -144,6 +148,25 @@ public final class HttpOriginLoader implements OriginLoader, AutoCloseable {
 
     private static String encodeQueryValue(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static void drainQuietly(InputStream in) {
+        if (in == null) {
+            return;
+        }
+        try {
+            byte[] buf = new byte[512];
+            int remaining = 4096;
+            while (remaining > 0) {
+                int read = in.read(buf, 0, Math.min(buf.length, remaining));
+                if (read == -1) {
+                    break;
+                }
+                remaining -= read;
+            }
+        } catch (IOException ignored) {
+            // Best-effort drain for HTTP keep-alive connection reuse.
+        }
     }
 
     private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {

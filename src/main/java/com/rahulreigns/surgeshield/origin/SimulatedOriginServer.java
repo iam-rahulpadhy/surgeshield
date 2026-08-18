@@ -45,8 +45,10 @@ public final class SimulatedOriginServer implements AutoCloseable {
         if (port < 0 || port > 65_535) {
             throw new IllegalArgumentException("port must be between 0 and 65535");
         }
-        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 128);
-        this.executor = Executors.newVirtualThreadPerTaskExecutor();
+        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1024);
+        // Use daemon platform workers so origin sleep latency is scheduled independently of the JVM's virtual-thread pool.
+        this.executor = Executors.newCachedThreadPool(
+                Thread.ofPlatform().name("simulated-origin-", 0).daemon(true).factory());
         this.server.setExecutor(executor);
         this.server.createContext("/origin", this::handleRequest);
         this.server.start();

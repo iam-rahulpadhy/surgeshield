@@ -1,5 +1,8 @@
 package com.rahulreigns.surgeshield;
 
+import com.rahulreigns.surgeshield.metrics.MetricsRegistry;
+import com.rahulreigns.surgeshield.metrics.MetricsSnapshot;
+
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -21,6 +24,7 @@ public class CacheEngine<K, V> implements AutoCloseable {
     private final TimeSource timeSource;
     private final SizeEstimator<? super K> keySizeEstimator;
     private final SizeEstimator<? super V> valueSizeEstimator;
+    private final MetricsRegistry metricsRegistry;
     private final ConcurrentHashMap<String, TenantCache<K, V>> tenants = new ConcurrentHashMap<>();
     private final ReentrantLock tenantLifecycleLock = new ReentrantLock();
     private final ExpirationSweeper sweeper;
@@ -47,10 +51,20 @@ public class CacheEngine<K, V> implements AutoCloseable {
             TimeSource timeSource,
             SizeEstimator<? super K> keySizeEstimator,
             SizeEstimator<? super V> valueSizeEstimator) {
+        this(config, timeSource, keySizeEstimator, valueSizeEstimator, new MetricsRegistry());
+    }
+
+    public CacheEngine(
+            CacheConfig config,
+            TimeSource timeSource,
+            SizeEstimator<? super K> keySizeEstimator,
+            SizeEstimator<? super V> valueSizeEstimator,
+            MetricsRegistry metricsRegistry) {
         this.config = Objects.requireNonNull(config, "config can't be null");
         this.timeSource = Objects.requireNonNull(timeSource, "timeSource can't be null");
         this.keySizeEstimator = Objects.requireNonNull(keySizeEstimator, "keySizeEstimator can't be null");
         this.valueSizeEstimator = Objects.requireNonNull(valueSizeEstimator, "valueSizeEstimator can't be null");
+        this.metricsRegistry = Objects.requireNonNull(metricsRegistry, "metricsRegistry can't be null");
         this.sweeper = new ExpirationSweeper(
                 config.sweepIntervalNanos(),
                 this::sweepAllTenantsOnce,
@@ -104,7 +118,8 @@ public class CacheEngine<K, V> implements AutoCloseable {
                                 + (config.maxTotalEntries() - allocatedCapacity));
             }
             TenantCache<K, V> cache = new TenantCache<>(
-                    capacity, freshTtl, staleRetention, config, timeSource, keySizeEstimator, valueSizeEstimator);
+                    name, metricsRegistry, capacity, freshTtl, staleRetention,
+                    config, timeSource, keySizeEstimator, valueSizeEstimator);
             tenants.put(name, cache);
             allocatedCapacity += capacity;
         } finally {
@@ -176,6 +191,21 @@ public class CacheEngine<K, V> implements AutoCloseable {
 
     public TimeSource timeSource() {
         return timeSource;
+    }
+
+    public MetricsRegistry metricsRegistry() {
+        return metricsRegistry;
+    }
+
+    public MetricsSnapshot metricsSnapshot() {
+        long totalSize = 0L;
+        for (TenantCache<K, V> cache : tenants.values()) {
+            totalSize += cache.size();
+        }
+        return metricsRegistry.snapshot(tenantId -> {
+            TenantCache<K, V> cache = tenants.get(tenantId);
+            return cache == null ? 0 : cache.size();
+        }, totalSize);
     }
 
     public V get(String tenantName, K key) {

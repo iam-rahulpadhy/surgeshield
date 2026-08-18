@@ -1,5 +1,7 @@
 package com.rahulreigns.surgeshield;
 
+import com.rahulreigns.surgeshield.metrics.MetricsRegistry;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -20,7 +22,12 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public class TenantCache<K, V> {
     private static final int EXPIRED_RECLAIM_SCAN_LIMIT = 16;
+    private static final int EVICT_NONE = 0;
+    private static final int EVICT_LAZY_EXPIRED = 1;
+    private static final int EVICT_LRU = 2;
 
+    private final String tenantId;
+    private final MetricsRegistry metrics;
     private final int capacity;
     private final Duration defaultFreshTtl;
     private final Duration defaultStaleRetention;
@@ -39,6 +46,8 @@ public class TenantCache<K, V> {
 
     TenantCache(int capacity, Duration defaultFreshTtl) {
         this(
+                null,
+                null,
                 capacity,
                 defaultFreshTtl,
                 Duration.ZERO,
@@ -49,6 +58,8 @@ public class TenantCache<K, V> {
     }
 
     TenantCache(
+            String tenantId,
+            MetricsRegistry metrics,
             int capacity,
             Duration defaultFreshTtl,
             Duration defaultStaleRetention,
@@ -71,6 +82,8 @@ public class TenantCache<K, V> {
         config.validateFreshTtlNanos(defaultFreshTtl);
         config.validateStaleRetentionNanos(defaultStaleRetention);
 
+        this.tenantId = tenantId;
+        this.metrics = metrics;
         this.capacity = capacity;
         this.defaultFreshTtl = defaultFreshTtl;
         this.defaultStaleRetention = defaultStaleRetention;
@@ -109,7 +122,7 @@ public class TenantCache<K, V> {
         detachNode(node);
     }
 
-    private void evictBeforeInsert(long nowNanos) {
+    private int evictBeforeInsert(long nowNanos) {
         // Reclaim a hard-expired entry in a bounded LRU-end probe before evicting live/retained data.
         Node<K, V> probe = tail.prev;
         int steps = 0;
@@ -117,7 +130,7 @@ public class TenantCache<K, V> {
             Node<K, V> prev = probe.prev;
             if (isHardExpired(probe, nowNanos)) {
                 dropNode(probe);
-                return;
+                return EVICT_LAZY_EXPIRED;
             }
             probe = prev;
             steps++;
@@ -125,7 +138,9 @@ public class TenantCache<K, V> {
         Node<K, V> lru = tail.prev;
         if (lru != head) {
             dropNode(lru);
+            return EVICT_LRU;
         }
+        return EVICT_NONE;
     }
 
     private void clearEntries() {
@@ -195,14 +210,27 @@ public class TenantCache<K, V> {
         long staleNanos = config.validateStaleRetentionNanos(staleRetention);
         long totalRetentionNanos = addRetentionNanos(freshNanos, staleNanos);
 
+        int evictionOutcome = EVICT_NONE;
         lock.lock();
         try {
             ensureActive();
             mutationSequence++;
             activeLoadTokens.remove(key);
-            upsertEntry(key, value, freshNanos, totalRetentionNanos);
+            evictionOutcome = upsertEntry(key, value, freshNanos, totalRetentionNanos);
         } finally {
             lock.unlock();
+        }
+        recordEviction(evictionOutcome);
+    }
+
+    private void recordEviction(int evictionOutcome) {
+        if (metrics == null || evictionOutcome == EVICT_NONE) {
+            return;
+        }
+        if (evictionOutcome == EVICT_LAZY_EXPIRED) {
+            metrics.recordLazyExpiration(tenantId, 1L);
+        } else if (evictionOutcome == EVICT_LRU) {
+            metrics.recordLruEviction(tenantId, 1L);
         }
     }
 
@@ -214,11 +242,12 @@ public class TenantCache<K, V> {
         }
     }
 
-    private void upsertEntry(K key, V value, long freshNanos, long totalRetentionNanos) {
+    private int upsertEntry(K key, V value, long freshNanos, long totalRetentionNanos) {
         long now = timeSource.nanoTime();
         long freshnessDeadline = now + freshNanos;
         long hardExpirationDeadline = now + totalRetentionNanos;
 
+        int evictionOutcome = EVICT_NONE;
         Node<K, V> node = keyNodePairs.get(key);
         if (node != null) {
             node.value = value;
@@ -227,12 +256,13 @@ public class TenantCache<K, V> {
             promoteNode(node);
         } else {
             if (keyNodePairs.size() == capacity) {
-                evictBeforeInsert(now);
+                evictionOutcome = evictBeforeInsert(now);
             }
             node = new Node<>(key, value, freshnessDeadline, hardExpirationDeadline);
             keyNodePairs.put(key, node);
             insertNode(node);
         }
+        return evictionOutcome;
     }
 
     public void put(K key, V value, Duration freshTtl) {
@@ -246,6 +276,7 @@ public class TenantCache<K, V> {
     public V get(K key) {
         validateKey(key);
 
+        boolean lazyExpired = false;
         lock.lock();
         try {
             ensureActive();
@@ -256,6 +287,7 @@ public class TenantCache<K, V> {
             long now = timeSource.nanoTime();
             if (isHardExpired(node, now)) {
                 dropNode(node);
+                lazyExpired = true;
                 return null;
             }
             if (!isFresh(node, now)) {
@@ -266,6 +298,9 @@ public class TenantCache<K, V> {
             return node.value;
         } finally {
             lock.unlock();
+            if (lazyExpired && metrics != null) {
+                metrics.recordLazyExpiration(tenantId, 1L);
+            }
         }
     }
 
@@ -288,6 +323,7 @@ public class TenantCache<K, V> {
     private CacheEntryView<V> lookupInternal(K key, boolean promoteFresh) {
         validateKey(key);
 
+        boolean lazyExpired = false;
         lock.lock();
         try {
             ensureActive();
@@ -298,6 +334,7 @@ public class TenantCache<K, V> {
             long now = timeSource.nanoTime();
             if (isHardExpired(node, now)) {
                 dropNode(node);
+                lazyExpired = true;
                 return new CacheEntryView<>(EntryState.HARD_EXPIRED, null, 0L, 0L);
             }
             EntryState state = isFresh(node, now) ? EntryState.FRESH : EntryState.STALE;
@@ -308,6 +345,9 @@ public class TenantCache<K, V> {
                     state, node.value, node.freshnessDeadlineNanos, node.hardExpirationDeadlineNanos);
         } finally {
             lock.unlock();
+            if (lazyExpired && metrics != null) {
+                metrics.recordLazyExpiration(tenantId, 1L);
+            }
         }
     }
 
@@ -388,6 +428,8 @@ public class TenantCache<K, V> {
         long staleNanos = config.validateStaleRetentionNanos(defaultStaleRetention);
         long totalRetentionNanos = addRetentionNanos(freshNanos, staleNanos);
 
+        int evictionOutcome = EVICT_NONE;
+        boolean stored = false;
         lock.lock();
         try {
             ensureActive();
@@ -396,10 +438,14 @@ public class TenantCache<K, V> {
                 return false;
             }
             mutationSequence++;
-            upsertEntry(key, value, freshNanos, totalRetentionNanos);
+            evictionOutcome = upsertEntry(key, value, freshNanos, totalRetentionNanos);
+            stored = true;
             return true;
         } finally {
             lock.unlock();
+            if (stored) {
+                recordEviction(evictionOutcome);
+            }
         }
     }
 
@@ -439,12 +485,12 @@ public class TenantCache<K, V> {
         if (maxScan <= 0) {
             return 0;
         }
+        int removed = 0;
         lock.lock();
         try {
             if (!active || keyNodePairs.isEmpty()) {
                 return 0;
             }
-            int removed = 0;
             int remaining = Math.min(maxScan, keyNodePairs.size());
             while (remaining > 0 && !keyNodePairs.isEmpty()) {
                 if (sweepCursor == head) {
@@ -464,6 +510,9 @@ public class TenantCache<K, V> {
             return removed;
         } finally {
             lock.unlock();
+            if (removed > 0 && metrics != null) {
+                metrics.recordActiveExpiration(tenantId, removed);
+            }
         }
     }
 
