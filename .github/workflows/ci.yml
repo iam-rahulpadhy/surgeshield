@@ -1,0 +1,52 @@
+name: SurgeShield CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-build-and-test:
+    name: Backend Build & Test (Java 25)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Build and run automated JUnit 5 suite
+        run: mvn -B clean test
+
+      - name: Package JAR and run V1 core verification
+        run: |
+          mvn -B -DskipTests package
+          java -cp target/classes com.rahulreigns.surgeshield.Main
+
+  frontend-build:
+    name: Frontend Build (React + Vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies and build production bundle
+        run: |
+          npm ci
+          npm run build

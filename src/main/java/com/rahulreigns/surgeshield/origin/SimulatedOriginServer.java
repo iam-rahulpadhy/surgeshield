@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -40,6 +41,7 @@ public final class SimulatedOriginServer implements AutoCloseable {
     private volatile int transientFailureStatus = 503;
     private volatile int outageStatus = 503;
     private volatile long latencyMillis = 0L;
+    private volatile double failureProbability = 0.0;
 
     public SimulatedOriginServer(int port) throws IOException {
         if (port < 0 || port > 65_535) {
@@ -112,6 +114,13 @@ public final class SimulatedOriginServer implements AutoCloseable {
         return counter == null ? 0L : counter.get();
     }
 
+    public void setFailureProbability(double failureProbability) {
+        if (!Double.isFinite(failureProbability) || failureProbability < 0.0 || failureProbability > 1.0) {
+            throw new IllegalArgumentException("failureProbability must be between 0.0 and 1.0");
+        }
+        this.failureProbability = failureProbability;
+    }
+
     public void resetCounts() {
         totalRequests.set(0);
         keyRequestCounts.clear();
@@ -149,6 +158,11 @@ public final class SimulatedOriginServer implements AutoCloseable {
 
             if (outageActive.get()) {
                 sendText(exchange, outageStatus, "Origin outage");
+                return;
+            }
+            double prob = failureProbability;
+            if (prob > 0.0 && ThreadLocalRandom.current().nextDouble() < prob) {
+                sendText(exchange, transientFailureStatus, "Probabilistic transient failure");
                 return;
             }
             if (decrementIfPositive(remainingTransientFailures)) {

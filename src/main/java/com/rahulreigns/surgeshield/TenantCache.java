@@ -41,7 +41,7 @@ public class TenantCache<K, V> {
     private final ReentrantLock lock = new ReentrantLock();
     private Node<K, V> sweepCursor = head;
     private long mutationSequence = 0L;
-    private final Map<K, Long> activeLoadTokens = new HashMap<>();
+    private final Map<K, Set<Long>> activeLoadTokens = new HashMap<>();
     private boolean active = true;
 
     TenantCache(int capacity, Duration defaultFreshTtl) {
@@ -414,7 +414,7 @@ public class TenantCache<K, V> {
         try {
             ensureActive();
             long token = ++mutationSequence;
-            activeLoadTokens.put(key, token);
+            activeLoadTokens.computeIfAbsent(key, ignored -> new HashSet<>()).add(token);
             return token;
         } finally {
             lock.unlock();
@@ -433,8 +433,7 @@ public class TenantCache<K, V> {
         lock.lock();
         try {
             ensureActive();
-            Long current = activeLoadTokens.remove(key);
-            if (current == null || current != expectedToken) {
+            if (!consumeLoadTokenLocked(key, expectedToken)) {
                 return false;
             }
             mutationSequence++;
@@ -454,8 +453,7 @@ public class TenantCache<K, V> {
         lock.lock();
         try {
             ensureActive();
-            Long current = activeLoadTokens.remove(key);
-            if (current == null || current != expectedToken) {
+            if (!consumeLoadTokenLocked(key, expectedToken)) {
                 return false;
             }
             mutationSequence++;
@@ -475,10 +473,21 @@ public class TenantCache<K, V> {
         }
         lock.lock();
         try {
-            activeLoadTokens.remove(key, expectedToken);
+            consumeLoadTokenLocked(key, expectedToken);
         } finally {
             lock.unlock();
         }
+    }
+
+    private boolean consumeLoadTokenLocked(K key, long expectedToken) {
+        Set<Long> tokens = activeLoadTokens.get(key);
+        if (tokens == null || !tokens.remove(expectedToken)) {
+            return false;
+        }
+        if (tokens.isEmpty()) {
+            activeLoadTokens.remove(key);
+        }
+        return true;
     }
 
     int sweepExpired(int maxScan, long nowNanos) {
