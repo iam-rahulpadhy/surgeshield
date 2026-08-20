@@ -1,0 +1,13 @@
+PASS: LRU, TTL boundaries, size limits
+PASS: Concurrent cache operations
+PASS: Active sweeper and tenant isolation
+PASS: Singleflight success
+PASS: Singleflight failure, cleanup and retry
+PASS: Interrupted follower does not cancel shared work
+PASS: Global/tenant permits and parallel keys
+PASS: Stale policies, refresh and cooldown
+PASS: Concurrent token bucket and tenant rate limits
+PASS: TCP framing and connection reuse
+PASS: Real TCP/HTTP stampede, outage and expiry
+11/11 check groups passed
+PASS: JavaScript syntax

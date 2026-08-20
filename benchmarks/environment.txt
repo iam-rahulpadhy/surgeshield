@@ -1,0 +1,4 @@
+Java 21.0.12.1; Linux amd64; processors=4
+
+Recorded UTC: 2026-12-14T19:45:36Z
+Model name:                              AMD EPYC 9V74 80-Core Processor

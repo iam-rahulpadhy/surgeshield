@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="An interactive experiment in traffic-resilient caching.">
+  <title>SurgeShield — Stay online.</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="shell nav">
+    <a class="brand" href="/" aria-label="SurgeShield home"><svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><path d="M16 3 27 7v9c0 6-5 10-11 13C10 26 5 22 5 16V7Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="m17 8-7 10h6l-1 6 8-11h-7Z" fill="currentColor"/></svg>SurgeShield<span class="brand-period">.</span></a>
+    <nav aria-label="Main navigation"><a href="#simulator">Simulator</a><a href="#how">How it works</a></nav>
+  </header>
+  <main class="shell">
+    <section class="hero">
+      <div class="eyebrow"><span class="signal"></span> A LIVE CACHING EXPERIMENT</div>
+      <h1>Traffic spikes.<br><span>Not downtime.</span></h1>
+      <p>When thousands of requests hit an expired cache, the backend can be overwhelmed. SurgeShield coordinates those requests so the backend has less work to do.</p>
+      <div class="hero-meta">Java 25 <span>·</span> Virtual threads <span>·</span> Real TCP + HTTP</div>
+    </section>
+    <section id="simulator" class="experiment" aria-labelledby="sim-heading">
+      <div class="section-head"><div><div class="eyebrow section-label">THE EXPERIMENT</div><h2 id="sim-heading">See the difference.</h2></div><span class="live"><span class="signal"></span> Live measurements</span></div>
+      <form id="controls">
+        <div class="field"><label for="scenario">Scenario</label><select id="scenario"><option value="STAMPEDE">Traffic spike on one key</option><option value="EXPIRY">Many keys expire together</option><option value="OUTAGE">Backend outage</option><option value="NOISY">One noisy tenant</option><option value="WARM">Normal cache traffic</option></select></div>
+        <div class="field clients"><label for="clients">Concurrent clients</label><select id="clients"><option>12</option><option>24</option><option selected>48</option><option>64</option></select></div>
+        <button id="run" type="submit"><span id="button-text">Run simulation</span><span class="arrow" aria-hidden="true">↗</span></button>
+      </form>
+      <p class="scenario-description" id="scenario-description"></p>
+      <div class="comparison" id="comparison">
+        <article class="lane baseline">
+          <div class="lane-head"><h3>Conventional cache</h3><span>BASELINE</span></div>
+          <svg class="network" viewBox="0 0 300 100" role="img" aria-label="Illustration of requests passing through a conventional cache to a backend"><g class="users" fill="currentColor"><circle cx="28" cy="20" r="4"/><circle cx="28" cy="40" r="4"/><circle cx="28" cy="60" r="4"/><circle cx="28" cy="80" r="4"/></g><g class="wires" fill="none" stroke-width="1.4"><path d="M34 20H50L85 44H110 M34 40H62L85 48H110 M34 60H62L85 52H110 M34 80H50L85 56H110"/><path d="M170 42H206L235 20H255 M170 48H212L235 40H255 M170 52H212L235 60H255 M170 58H206L235 80H255"/></g><rect class="node" x="110" y="33" width="60" height="34" rx="6"/><text x="140" y="54" text-anchor="middle">Cache</text><g class="server"><rect x="255" y="12" width="24" height="76" rx="5"/><path d="M260 26h14m-14 16h14m-14 16h14m-14 16h14"/></g></svg>
+          <div class="measurement"><span id="base-fetches" class="number">—</span><span class="metric-label">backend calls</span></div>
+          <progress id="base-bar" max="1" value="0" aria-label="Conventional backend calls"></progress>
+        </article>
+        <article class="lane shield">
+          <div class="lane-head"><h3>SurgeShield</h3><span>PROTECTED</span></div>
+          <svg class="network" viewBox="0 0 300 100" role="img" aria-label="Illustration of shared requests through SurgeShield"><g class="users" fill="currentColor"><circle cx="28" cy="20" r="4"/><circle cx="28" cy="40" r="4"/><circle cx="28" cy="60" r="4"/><circle cx="28" cy="80" r="4"/></g><g class="wires" fill="none" stroke-width="1.4"><path d="M34 20H50L85 44H110 M34 40H62L85 48H110 M34 60H62L85 52H110 M34 80H50L85 56H110"/><path d="M190 50H255" stroke-width="2.8"/></g><rect class="node" x="110" y="33" width="80" height="34" rx="6"/><text x="150" y="54" text-anchor="middle">Coordinate</text><g class="server"><rect x="255" y="12" width="24" height="76" rx="5"/><path d="M260 26h14m-14 16h14m-14 16h14m-14 16h14"/></g></svg>
+          <div class="measurement"><span id="shield-fetches" class="number">—</span><span class="metric-label">backend calls</span></div>
+          <progress id="shield-bar" max="1" value="0" aria-label="SurgeShield backend calls"></progress>
+        </article>
+      </div>
+      <p id="status" class="status" role="status" aria-live="polite">Run a simulation to generate real results. Diagrams are illustrative.</p>
+      <div id="results" hidden>
+        <div class="outcome"><div><div class="eyebrow">THIS RUN</div><h3 id="result-headline"></h3></div><p id="result-context"></p></div>
+        <div class="key-metrics"><div><span>Successful responses</span><strong id="success-values"></strong></div><div><span>P99 latency · successful only</span><strong id="latency-values"></strong></div><div><span>Stale / rejected · SurgeShield</span><strong id="tradeoff-values"></strong></div></div>
+        <p id="result-note" class="note"></p>
+        <details><summary>Technical measurements <span>+</span></summary><div class="table-wrap"><table><thead><tr><th scope="col">Measured outcome</th><th scope="col">Conventional</th><th scope="col">SurgeShield</th></tr></thead><tbody id="details-results"></tbody></table></div><div id="tenant-results"></div><p class="note">Latency includes TCP round trips, excluding connection setup; percentiles are for successful responses only. Backend calls include completed background refreshes. Throughput is successful responses per second during a finite burst, not sustained production capacity.</p></details>
+      </div>
+    </section>
+    <section id="how" class="how"><div><div class="eyebrow section-label">UNDER THE HOOD</div><h2>Less work.<br>More resilience.</h2><p>One cache server. A few carefully designed mechanisms.</p></div><div class="principles"><article><span>01</span><div><h3>Share the fetch.</h3><p>Singleflight merges overlapping misses for the same tenant and key.</p></div></article><article><span>02</span><div><h3>Protect the backend.</h3><p>Semaphores cap origin concurrency; token buckets limit tenant traffic.</p></div></article><article><span>03</span><div><h3>Stay useful during failure.</h3><p>Refresh in the background and serve eligible stale data within strict TTL limits.</p></div></article></div></section>
+  </main>
+  <footer class="shell footer"><span>SurgeShield <span class="muted">/ A backend engineering project</span></span><span class="muted">Synthetic workloads. Measured results.</span></footer>
+</body>
+</html>

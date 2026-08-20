@@ -1,24 +1,7 @@
 services:
   surgeshield-demo:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: surgeshield-demo
+    build: .
     init: true
     ports:
-      - "${DEMO_PORT:-8080}:8080"
-    environment:
-      DEMO_HOST: "0.0.0.0"
-      DEMO_PORT: "8080"
-      DEMO_MAX_CONCURRENT_RUNS: "${DEMO_MAX_CONCURRENT_RUNS:-2}"
-      DEMO_RUN_TIMEOUT_SECONDS: "${DEMO_RUN_TIMEOUT_SECONDS:-15}"
-      DEMO_STATIC_DIR: "/app/static"
-      DEMO_PRERECORDED_PATH: "/app/benchmarks/benchmark-results.json"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health || exit 1"]
-      interval: 15s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
+      - "127.0.0.1:${DEMO_PORT:-8080}:8080"
     stop_grace_period: 10s
-    restart: unless-stopped

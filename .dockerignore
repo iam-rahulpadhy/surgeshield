@@ -1,7 +1,7 @@
-target/
-frontend/node_modules/
-frontend/dist/
-.git/
-.idea/
-.vscode/
-*.iml
+.git
+.idea
+target
+node_modules
+dist
+benchmarks
+scripts
